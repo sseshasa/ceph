@@ -2398,7 +2398,7 @@ struct pg_stat_t {
   utime_t last_active;  // state & PG_STATE_ACTIVE
   utime_t last_peered;  // state & PG_STATE_ACTIVE || state & PG_STATE_PEERED
   utime_t last_clean;   // state & PG_STATE_CLEAN
-  utime_t last_degraded; // state & (PG_STATE_DEGRADED | PG_STATE_UNDERSIZED)
+  utime_t last_degraded; // vulnerability-window onset, mirrors pg_history_t
   utime_t last_unstale; // (state & PG_STATE_STALE) == 0
   utime_t last_undegraded; // (state & PG_STATE_DEGRADED) == 0
   utime_t last_fullsized; // (state & PG_STATE_UNDERSIZED) == 0
@@ -3009,8 +3009,10 @@ struct pg_history_t {
   /**
    * PG vulnerability-window onset, merged across peers (unlike pg_stat_t's
    * same-named fields, which are only ever wholesale-copied, never merged
-   * -- see merge() below). last_degraded stays pinned at the true onset
-   * once latched; vuln_window_reported is a separate "recorded up to"
+   * -- see merge() below). last_degraded stays pinned at the onset once
+   * latched, except that it moves forward once if a placement-only window
+   * loses redundancy (see vuln_placement_only below); vuln_window_reported
+   * is a separate "recorded up to"
    * marker (the time of the clean publish that closed the last window)
    * that gates re-recording, so last_degraded itself never needs to be
    * artificially moved. last_clean is set to vuln_window_reported's value
@@ -3047,6 +3049,18 @@ struct pg_history_t {
    */
   utime_t rebuild_active_accum;
 
+  /**
+   * True while the open vulnerability window has never shown reduced
+   * redundancy (PeeringState::redundancy_reduced()), e.g. a CRUSH
+   * rebalance backfilling behind a complete acting set. Set when the
+   * window latches, cleared on the first reduced sample and never set
+   * again for that window; clearing it also moves last_degraded forward to
+   * the loss, so only the time after it is counted. Read only while a
+   * window is open. Defaults to false, so an unknown or older-peer value
+   * counts as redundancy loss, from that peer's onset.
+   */
+  bool vuln_placement_only = false;
+
   friend bool operator==(const pg_history_t& l, const pg_history_t& r) {
     return
       l.epoch_created == r.epoch_created &&
@@ -3071,7 +3085,8 @@ struct pg_history_t {
       l.vuln_window_reported == r.vuln_window_reported &&
       l.last_rebuild_active_start == r.last_rebuild_active_start &&
       l.rebuild_span_reported == r.rebuild_span_reported &&
-      l.rebuild_active_accum == r.rebuild_active_accum;
+      l.rebuild_active_accum == r.rebuild_active_accum &&
+      l.vuln_placement_only == r.vuln_placement_only;
   }
 
   pg_history_t() {}
@@ -3165,14 +3180,34 @@ struct pg_history_t {
       modified = true;
     }
     // Vulnerability-window onset: not monotonic, so take the EARLIEST
-    // still-open onset (whoever noticed the transition first), anchored
+    // still-open onset (whoever noticed the transition first), unless only
+    // one side has seen the window lose redundancy (see below), anchored
     // against the merged vuln_window_reported. If neither side is open,
     // both onsets are just stale leftovers, so fall back to a plain max.
     {
       const bool mine_open = last_degraded > vuln_window_reported;
       const bool other_open = other.last_degraded > vuln_window_reported;
-      utime_t merged_last_degraded;
+      const bool mine_placement_only = vuln_placement_only;
+      // Placement-only only if every side holding the open window agrees.
+      bool merged_placement_only = vuln_placement_only;
       if (mine_open && other_open) {
+        merged_placement_only =
+          vuln_placement_only && other.vuln_placement_only;
+      } else if (other_open) {
+        merged_placement_only = other.vuln_placement_only;
+      }
+      if (merged_placement_only != vuln_placement_only) {
+        vuln_placement_only = merged_placement_only;
+        modified = true;
+      }
+      utime_t merged_last_degraded;
+      if (mine_open && other_open &&
+          mine_placement_only != other.vuln_placement_only) {
+        // Only one side has seen the window lose redundancy, which moved
+        // its onset forward to the loss; that onset wins.
+        merged_last_degraded =
+          mine_placement_only ? other.last_degraded : last_degraded;
+      } else if (mine_open && other_open) {
         merged_last_degraded = std::min(last_degraded, other.last_degraded);
       } else if (mine_open) {
         merged_last_degraded = last_degraded;

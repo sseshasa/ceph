@@ -2679,6 +2679,14 @@ public:
   void pause_rebuild_span();
 
   /**
+   * Drop the active-rebuild time accrued so far in this episode, without
+   * recording it, and restart a still-armed span from now. Called when a
+   * placement-only window loses redundancy, so pg_rebuild_duration, like
+   * pg_vulnerability_duration, counts only time after the loss.
+   */
+  void restart_rebuild_span();
+
+  /**
    * Close the active-rebuild latch: fold any still-armed span into
    * info.history.rebuild_active_accum (via pause_rebuild_span()), then
    * record the whole accumulated total as one rs_pg_rebuild_duration/
@@ -2688,6 +2696,21 @@ public:
    * and Recovered (the true close).
    */
   void close_rebuild_span();
+
+  /**
+   * True if the acting set currently holds less than full redundancy:
+   * undersized, missing objects on any acting shard, or unfound objects.
+   * Backfill targets outside the acting set are ignored, so a rebalance
+   * that backfills behind a complete acting set is not reduced. Only
+   * meaningful while peered or activating; returns false otherwise.
+   */
+  bool redundancy_reduced() const;
+
+  /// The open vulnerability window, if any, is placement-only.
+  bool vuln_window_placement_only() const {
+    return info.history.last_degraded > info.history.vuln_window_reported &&
+      info.history.vuln_placement_only;
+  }
 
   /**
    * Set when a rebuild-stats transition changes info.history (vulnerability

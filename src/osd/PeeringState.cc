@@ -4893,9 +4893,9 @@ std::optional<pg_stat_t> PeeringState::prepare_stats_for_publish(
      * (persisted with the PG info, and genuinely merged across peers on
      * every peering info exchange -- see pg_history_t::merge()) track it:
      *  - last_degraded: latched, on the first publish of a new window, to
-     *    the onset (last_change, i.e. when the state transition happened),
-     *    and never moved again -- neither while the episode is open nor
-     *    after it is recorded.
+     *    the onset (last_change, i.e. when the state transition happened).
+     *    It moves only once more, forward, when a placement-only window
+     *    loses redundancy (see below); never after it is recorded.
      *  - vuln_window_reported: the "recorded up to" marker. When a window
      *    is recorded, this advances to the time of the clean publish that
      *    closed it, so a later publish (this OSD's own, a peer's after a
@@ -4926,8 +4926,14 @@ std::optional<pg_stat_t> PeeringState::prepare_stats_for_publish(
      * An empty or dataless window still counts (durability risk exists from
      * the state transition itself, independent of whether any object was
      * ever at risk), and a misplacement-only window (e.g. benign CRUSH
-     * rebalancing) still counts, indistinguishable here from a genuine failure
-     * -- separating those needs OSDMap correlation, tracked separately.
+     * rebalancing) is tracked the same way. pg_history_t.vuln_placement_only
+     * marks a window in which the acting set never lost redundancy
+     * (redundancy_reduced()); such a window, and any rebuild span inside it,
+     * is closed as usual but not counted. If it later loses redundancy, it
+     * is counted from the loss: the onset moves forward to it and rebuild
+     * time accrued before it is dropped. The flag changes at most twice
+     * per window (latch, first reduced sample), so it never makes an
+     * ordinary publish change pg_history_t.
      * pg_rebuild_duration is a companion counter for the active
      * recovery/backfill portion of the window only.
      */
@@ -4956,15 +4962,34 @@ std::optional<pg_stat_t> PeeringState::prepare_stats_for_publish(
           info.history.last_degraded =
             (info.stats.last_change > info.stats.last_clean)
               ? info.stats.last_change : now;
+          info.history.vuln_placement_only = !redundancy_reduced();
           psdout(15) << "rebuild-stats: vulnerability window opened for "
                      << info.pgid << " at " << info.history.last_degraded
-                     << dendl;
+                     << " placement_only="
+                     << info.history.vuln_placement_only << dendl;
            // Mark info dirty here and let PG::publish_stats_to_osd() force an
            // immediate, standalone write if nothing else is already about to.
           dirty_info = true;
           // Also flag that replicas don't know about this onset yet.
           // Active::react(AdvMap) retries share_pg_info() on our behalf until
           // one actually goes out, the same way it does for a recorded close.
+          rebuild_stats_unshared = true;
+        } else if (info.history.vuln_placement_only && redundancy_reduced()) {
+          // The open window has now lost redundancy. Clear once and never
+          // set again for this window, so the flag changes (and forces a
+          // full info write) at most once per window. The placement-only
+          // time before the loss is not counted: move the onset to the
+          // loss (same last_change rule as the latch, but never backwards)
+          // and drop rebuild time accrued before it.
+          info.history.vuln_placement_only = false;
+          info.history.last_degraded =
+            (info.stats.last_change > info.history.last_degraded)
+              ? info.stats.last_change : now;
+          restart_rebuild_span();
+          psdout(15) << "rebuild-stats: vulnerability window for "
+                     << info.pgid << " lost redundancy, onset moved to "
+                     << info.history.last_degraded << dendl;
+          dirty_info = true;
           rebuild_stats_unshared = true;
         }
       } else if (info.history.last_degraded > info.history.vuln_window_reported &&
@@ -4980,7 +5005,12 @@ std::optional<pg_stat_t> PeeringState::prepare_stats_for_publish(
         // publish, a peer that inherits this history, or this OSD after a
         // restart) -- last_degraded itself stays pinned at the true onset.
         const utime_t dur = now - info.history.last_degraded;
-        if (dur.to_msec() > 0) {
+        if (info.history.vuln_placement_only) {
+          psdout(15) << "rebuild-stats: placement-only vulnerability window "
+                     << "for " << info.pgid << " onset="
+                     << info.history.last_degraded << " duration=" << dur
+                     << " (not counted)" << dendl;
+        } else if (dur.to_msec() > 0) {
           PerfCounters &perf = pl->get_peering_perf();
           // recoverystate_perf is one OSD-wide object shared by every PG
           // shard, so the min/max gauges are updated atomically. They hold
@@ -6280,6 +6310,31 @@ void PeeringState::pause_rebuild_span()
   }
 }
 
+void PeeringState::restart_rebuild_span()
+{
+  const bool armed = info.history.last_rebuild_active_start >
+                     info.history.rebuild_span_reported;
+  if (!armed && info.history.rebuild_active_accum == utime_t()) {
+    return;
+  }
+  // Advance rebuild_span_reported, as a pause does, so merge() lets this
+  // reset win over a peer still holding the old onset and accumulator.
+  // A still-armed span restarts just after it: an onset equal to
+  // rebuild_span_reported would read as not armed.
+  const utime_t now = ceph_clock_now();
+  ldout(cct, 15) << "rebuild-stats: dropped placement-only rebuild time for "
+                 << info.pgid << " accumulated="
+                 << info.history.rebuild_active_accum
+                 << (armed ? " (span still armed)" : "") << dendl;
+  info.history.rebuild_active_accum = utime_t();
+  info.history.rebuild_span_reported = now;
+  if (armed) {
+    info.history.last_rebuild_active_start = now + utime_t(0, 1);
+  }
+  dirty_info = true;
+  rebuild_stats_unshared = true;
+}
+
 void PeeringState::close_rebuild_span()
 {
   // Fold any still-armed remainder in first. Guarded on
@@ -6291,7 +6346,11 @@ void PeeringState::close_rebuild_span()
   pause_rebuild_span();
   if (info.history.rebuild_active_accum != utime_t()) {
     const utime_t dur = info.history.rebuild_active_accum;
-    if (dur.to_msec() > 0) {
+    if (vuln_window_placement_only()) {
+      ldout(cct, 15) << "rebuild-stats: placement-only rebuild span for "
+                     << info.pgid << " duration=" << dur
+                     << " (not counted)" << dendl;
+    } else if (dur.to_msec() > 0) {
       PerfCounters &perf = pl->get_peering_perf();
       perf.tinc_with_max(rs_pg_rebuild_duration, dur);
       perf.set_min_nonzero(rs_pg_rebuild_duration_min, dur.to_nsec());
@@ -6307,6 +6366,29 @@ void PeeringState::close_rebuild_span()
     dirty_info = true;
     rebuild_stats_unshared = true;
   }
+}
+
+bool PeeringState::redundancy_reduced() const
+{
+  if (!is_peered() && !is_activating()) {
+    return false;
+  }
+  if (is_undersized() || get_num_unfound() > 0) {
+    return true;
+  }
+  for (const auto &shard : actingset) {
+    if (shard == pg_whoami) {
+      if (pg_log.get_missing().num_missing() > 0) {
+        return true;
+      }
+      continue;
+    }
+    auto it = peer_missing.find(shard);
+    if (it != peer_missing.end() && it->second.num_missing() > 0) {
+      return true;
+    }
+  }
+  return false;
 }
 
 #undef dout_prefix
