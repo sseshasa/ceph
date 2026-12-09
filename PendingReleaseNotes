@@ -215,6 +215,16 @@
   and such an image simply runs without a cache. Note that ``ceph config set
   ... rwl`` now fails, which may break automation.
 
+* RADOS: The ``pg_vulnerability_duration`` and ``pg_rebuild_duration`` OSD
+  performance counters, and their ``_min`` and ``_max`` gauges, no longer
+  count placement-only episodes. These are episodes in which a PG's acting
+  set never lost redundancy, such as a rebalance by the balancer or the PG
+  autoscaler, a reweight, or added capacity. The counters now measure
+  redundancy loss only, so totals, averages, and MTTR derived from them will
+  be lower than in earlier releases on clusters that rebalance often.
+  Dashboards or alerts tuned to the old values may need adjusting. See
+  :ref:`rados_operations_monitoring_pg_vulnerability_rebuild_duration`.
+
 >=21.0.0
 * CephFS: The ``fs subvolumegroup create`` command now supports the
   ``--namespace-isolated`` option. When a subvolume group is created with this flag,

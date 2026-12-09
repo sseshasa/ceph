@@ -490,7 +490,9 @@ tracks two per-OSD performance counters:
   reduced redundancy or placement health (``degraded``, ``undersized``, or
   with misplaced objects), from onset to the point it returned to
   ``active+clean``. Each such period, from onset until the PG is
-  ``active+clean`` again, is called an *episode*.
+  ``active+clean`` again, is called an *episode*. Only episodes in which
+  the PG actually lost redundancy are counted (see *placement-only*
+  below).
 - ``pg_rebuild_duration``: the subset of that time actually spent in
   active data movement (``Recovering`` or ``Backfilling``). The
   difference between the two is time spent *waiting* rather than
@@ -524,6 +526,19 @@ Both counters persist their onset in ``pg_history_t``
 (``pg_vulnerability_duration`` in ``last_degraded``/``last_clean``,
 ``pg_rebuild_duration`` in ``last_rebuild_active_start``), so both survive
 OSD restarts and primary handovers mid-episode or mid-rebuild.
+
+*Placement-only* episodes are not counted. An episode is placement-only
+if the PG's acting set never lost redundancy during it: the PG was never
+``undersized``, no OSD in the acting set was missing objects, and no
+objects were unfound. A typical example is a rebalance by the balancer
+or the PG autoscaler, a reweight, or added capacity, where data is copied
+to new OSDs while the existing complete copies keep serving. Such an
+episode, and any rebuild span inside it, is tracked as usual but is not
+recorded in either counter or their ``_min``/``_max`` gauges. An episode
+that loses redundancy at any point, for example because an OSD fails
+during a rebalance, is counted in full. The classification is kept in
+``pg_history_t`` (``vuln_placement_only``) with the onset, so it also
+survives restarts and handovers.
 
 .. note:: These counters are available in Umbrella and later releases. Some
    Tentacle releases have an earlier counter under one of these names that
@@ -653,8 +668,9 @@ Spot-checking a single PG
 -------------------------
 
 Without Prometheus, ``ceph pg query`` shows a PG's current
-``last_degraded`` timestamp directly, useful when investigating one
-specific PG:
+``last_degraded`` timestamp directly, and its ``history`` section shows
+``vuln_placement_only`` (meaningful only while an episode is open),
+useful when investigating one specific PG:
 
 .. prompt:: bash $
 
@@ -673,28 +689,22 @@ Known limitations
   MTTR query. Making that query ``NaN``-safe with ``clamp_min()`` turns
   an idle OSD's "no episode" into ``0``, and ``avg()`` then pulls the
   result down. Use the cluster-wide ratio-of-sums query instead.
-- A benign, automated rebalance, such as the **balancer** or
-  **pg_autoscaler** moving already-redundant data, a manual reweight,
-  or added capacity, is currently counted the same as a genuine
-  failure; cause attribution is not yet implemented. Both are enabled
-  by default (the balancer in ``upmap`` mode, autoscaling ``on`` for
-  new pools) and each evaluates for a possible change roughly every 60
-  seconds. This is continuous background activity, not an occasional
-  event, so on an actively managed cluster the *cumulative* totals of
-  these counters can end up dominated by benign rebalancing rather
-  than genuine incidents. ``ceph pg dump``'s ``num_objects_degraded``/
-  ``num_objects_misplaced`` split does **not** reliably distinguish
-  the two cases: backfill's own accounting can attribute a purely
-  cosmetic rebalance to ``num_objects_degraded`` whenever a backfill
-  target's deficit can't be paired against a matching source-side
-  entry, with no actual data at risk. To check whether one was active
-  around a suspicious spike: ``ceph balancer status`` reports
-  ``last_optimize_started``/``last_optimize_duration`` directly, and
-  ``ceph -s`` (or ``ceph progress``) shows a live "PG autoscaler
-  increasing/decreasing pool ... PGs" entry while pg_autoscaler is
-  actively resizing a pool. A proper fix (classifying cause directly
-  from OSDMap/interval history) is tracked as a separate,
-  not-yet-implemented effort.
+- Placement-only is decided by effect (was redundancy ever reduced?),
+  not by cause, so a few admin actions are counted as redundancy loss:
+
+  - Increasing a pool's ``size``: the PG is ``undersized`` until the new
+    copy is created, even though redundancy never dropped below its
+    earlier level.
+  - A remap onto an OSD that held the PG recently and can catch up from
+    the PG log: that OSD joins the acting set immediately with missing
+    objects.
+
+  During an upgrade, an episode that a not-yet-upgraded OSD helped track
+  is also counted, never treated as placement-only.
+- Don't use ``ceph pg dump``'s ``num_objects_degraded``/
+  ``num_objects_misplaced`` split to tell a rebalance from a failure:
+  backfill accounting can report a rebalance as degraded objects with no
+  data at risk.
 - A PG split (``pg_num`` increase) while a PG is not ``active+clean``
   copies the parent's onset to each new child PG. Each child's duration
   is correct for its own data, but the part of the window before the
@@ -707,6 +717,14 @@ Known limitations
 - A PG that is *inactive* (stuck below the ``Activating`` state) is
   **not** counted: these counters measure redundancy loss, not
   availability loss.
+- For the same reason, an outage during a placement-only episode can
+  leave the episode placement-only. If enough of the acting set's OSDs
+  go down at the same time that the PG becomes ``down``, ``incomplete``
+  or ``stale`` instead of ``undersized``, and they return with their data
+  intact, the PG never shows reduced redundancy and the episode is not
+  counted. If the OSDs go down one at a time, or the PG becomes
+  ``undersized`` or has missing objects before it is clean again, the
+  episode is counted.
 - These are ordinary perf counters: like every Ceph perf counter, they
   are in-memory only and reset to zero on that OSD's own restart. An
   episode's onset/duration bookkeeping in ``pg_history_t`` survives
