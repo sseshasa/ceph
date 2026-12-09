@@ -966,7 +966,219 @@ function TEST_rebuild_perf_ec_increments() {
       return 1
     }
 
+    # A killed OSD is redundancy loss, never placement-only.
+    if grep -q "rebuild-stats: placement-only vulnerability window for ${PG_SPG} " $log
+    then
+      echo "FAIL: a killed-OSD window must not be placement-only"
+      return 1
+    fi
+
     delete_pool $ecpoolname
+    kill_daemons $dir || return 1
+}
+
+# 4 OSDs and a size-2 replicated pool whose PG log is trimmed, so an OSD
+# newly mapped to the PG must be backfilled rather than caught up from the
+# log. A log catch-up would put that OSD in the acting set with missing
+# objects, which is redundancy loss, not a placement-only rebalance.
+function setup_rebalance_cluster() {
+    local dir=$1
+    local OSDS=4
+
+    # Pool size 2 from creation, so no size change opens a window of its own.
+    run_mon $dir a --osd_pool_default_size=2 || return 1
+    run_mgr $dir x || return 1
+    for osd in $(seq 0 $(expr $OSDS - 1))
+    do
+      run_osd $dir $osd --osd-mclock-skip-benchmark=true --debug-osd=15 \
+        --osd_min_pg_log_entries=50 --osd_max_pg_log_entries=100 \
+        --osd_pg_log_trim_min=10 || return 1
+    done
+
+    create_pool $poolname 1 1 || return 1
+    wait_for_clean || return 1
+    # Enough writes to trim the log past its start.
+    for i in $(seq 1 150)
+    do
+      rados -p $poolname put obj$i /etc/hostname || return 1
+    done
+    wait_for_clean || return 1
+}
+
+# Start a benign rebalance on a replicated pool: mark a healthy, up replica
+# of obj1's PG out with backfill held, so pg_temp keeps it in the acting set
+# while the new up OSD waits for backfill. Waits until the primary has
+# opened the vulnerability window, then prints "<pgid> <primary> <replica>".
+function start_held_rebalance() {
+    local dir=$1
+    local pool=$2
+
+    local primary
+    primary=$(get_primary $pool obj1)
+    local PG
+    PG=$(get_pg $pool obj1)
+    local replica
+    replica=$(get_not_primary $pool obj1)
+    local log=$dir/osd.${primary}.log
+
+    ceph osd set nobackfill >&2 || return 1
+    ceph osd out osd.${replica} >&2 || return 1
+
+    if [ "$(get_primary $pool obj1)" != "$primary" ]; then
+      echo "FAIL: primary changed after marking a replica out;" \
+           "test topology assumption broken" >&2
+      return 1
+    fi
+
+    local i
+    for i in $(seq 1 30)
+    do
+      flush_pg_stats >&2 || return 1
+      if grep -q "rebuild-stats: vulnerability window opened for ${PG} " $log
+      then
+        ceph pg map $PG --format=json | \
+          jq -e --argjson r "$replica" '.acting | index($r) != null' \
+          > /dev/null || {
+          echo "FAIL: osd.${replica} left the acting set of ${PG};" \
+               "test setup must force a backfill held behind pg_temp" >&2
+          return 1
+        }
+        echo "$PG $primary $replica"
+        return 0
+      fi
+      sleep 1
+    done
+    echo "FAIL: vulnerability window never opened for the rebalance" >&2
+    return 1
+}
+
+# A benign rebalance (a healthy OSD marked out, its data backfilled behind a
+# complete acting set) is placement-only: its window and rebuild span close
+# without being counted.
+function TEST_rebuild_perf_placement_only_rebalance() {
+    local dir=$1
+
+    setup_rebalance_cluster $dir || return 1
+
+    local before
+    before=$(CEPH_ARGS='' ceph --admin-daemon \
+             $(get_asok_path osd.$(get_primary $poolname obj1)) perf dump) || return 1
+
+    local started PG primary replica
+    started=$(start_held_rebalance $dir $poolname) || return 1
+    read PG primary replica <<< "$started"
+    local log=$dir/osd.${primary}.log
+
+    grep "rebuild-stats: vulnerability window opened for ${PG} " $log | \
+      grep -Eq "placement_only=(1|true)" || {
+      echo "FAIL: the rebalance window must open as placement-only"
+      return 1
+    }
+    sleep 2
+
+    ceph osd unset nobackfill || return 1
+    wait_for_clean || return 1
+    flush_pg_stats || return 1
+
+    if grep -q "rebuild-stats: vulnerability window for ${PG} lost redundancy" $log
+    then
+      echo "FAIL: a rebalance with a complete acting set lost redundancy"
+      return 1
+    fi
+    grep -q "rebuild-stats: placement-only vulnerability window for ${PG} " $log || {
+      echo "FAIL: the rebalance window must close as placement-only"
+      return 1
+    }
+    grep -q "rebuild-stats: placement-only rebuild span for ${PG} " $log || {
+      echo "FAIL: the rebalance rebuild span must close as placement-only"
+      return 1
+    }
+
+    local dump
+    dump=$(CEPH_ARGS='' ceph --admin-daemon $(get_asok_path osd.${primary}) \
+           perf dump) || return 1
+    # Only the rebalance happened since the baseline, so nothing new may
+    # be counted.
+    local delta
+    delta=$(jq -n --argjson a "$before" --argjson b "$dump" \
+      '[$a, $b] | map(.recoverystate_perf) |
+       {v: (.[1].pg_vulnerability_duration.avgcount -
+            .[0].pg_vulnerability_duration.avgcount),
+        r: (.[1].pg_rebuild_duration.avgcount -
+            .[0].pg_rebuild_duration.avgcount)}') || return 1
+    echo "INFO: counter deltas since the rebalance started: $delta"
+    echo "$delta" | jq -e '.v == 0 and .r == 0' > /dev/null || {
+      echo "FAIL: a rebalance-only run must not be counted"
+      return 1
+    }
+
+    delete_pool $poolname
+    kill_daemons $dir || return 1
+}
+
+# A rebalance that loses redundancy part way through (the still-acting,
+# marked-out OSD dies before backfill completes) is redundancy loss: the
+# window is cleared from placement-only once and counted.
+function TEST_rebuild_perf_placement_then_loss() {
+    local dir=$1
+
+    setup_rebalance_cluster $dir || return 1
+
+    local started PG primary replica
+    started=$(start_held_rebalance $dir $poolname) || return 1
+    read PG primary replica <<< "$started"
+    local log=$dir/osd.${primary}.log
+
+    grep "rebuild-stats: vulnerability window opened for ${PG} " $log | \
+      grep -Eq "placement_only=(1|true)" || {
+      echo "FAIL: the rebalance window must open as placement-only"
+      return 1
+    }
+
+    # The marked-out replica is still in the acting set; killing it leaves
+    # the PG undersized.
+    kill $(cat $dir/osd.${replica}.pid)
+    ceph osd down osd.${replica} || return 1
+
+    local lost=0
+    for i in $(seq 1 30)
+    do
+      flush_pg_stats || return 1
+      if grep -q "rebuild-stats: vulnerability window for ${PG} lost redundancy" $log
+      then
+        lost=1
+        break
+      fi
+      sleep 1
+    done
+    test "$lost" = 1 || {
+      echo "FAIL: the window never lost placement-only after killing an" \
+           "acting OSD"
+      return 1
+    }
+
+    ceph osd unset nobackfill || return 1
+    wait_for_clean || return 1
+    flush_pg_stats || return 1
+
+    local lost_count
+    lost_count=$(grep -c "rebuild-stats: vulnerability window for ${PG} lost redundancy" $log)
+    test "$lost_count" = 1 || {
+      echo "FAIL: expected the flag to clear exactly once, got $lost_count"
+      return 1
+    }
+    grep -q "rebuild-stats: recorded vulnerability window for ${PG} " $log || {
+      echo "FAIL: the window must be counted as redundancy loss"
+      return 1
+    }
+    if grep -Eq "rebuild-stats: placement-only (vulnerability window|rebuild span) for ${PG} " $log
+    then
+      echo "FAIL: a window that lost redundancy, and its rebuild spans," \
+           "must not be placement-only"
+      return 1
+    fi
+
+    delete_pool $poolname
     kill_daemons $dir || return 1
 }
 

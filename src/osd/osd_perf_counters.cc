@@ -603,8 +603,8 @@ PerfCounters *build_recoverystate_perf(CephContext *cct) {
     "episode is recorded exactly once regardless of primary handovers or "
     "interval restarts, and it survives OSD restarts. This is exposure time, not "
     "data-movement time -- empty/dataless windows are counted, and "
-    "misplacement-only episodes (e.g. benign CRUSH rebalancing) are "
-    "counted indistinguishably from genuine failures. See "
+    "placement-only windows, in which the acting set never lost redundancy "
+    "(e.g. benign CRUSH rebalancing), are not counted. See "
     "pg_vulnerability_duration_min/_max for the shortest/longest single "
     "window.",
     NULL, PerfCountersBuilder::PRIO_USEFUL);
@@ -627,7 +627,8 @@ PerfCounters *build_recoverystate_perf(CephContext *cct) {
     "(pg_vulnerability_duration). A purely silent window (e.g. an empty "
     "PG) records nothing here even though pg_vulnerability_duration "
     "does -- their difference, summed over a window, is the silent "
-    "exposure time (degraded with no observed recovery progress). See "
+    "exposure time (degraded with no observed recovery progress). Spans "
+    "inside a placement-only window are not counted. See "
     "pg_rebuild_duration_min/_max for the shortest/longest single rebuild "
     "span.",
     NULL, PerfCountersBuilder::PRIO_USEFUL);

@@ -3936,6 +3936,217 @@ TEST_F(PeeringStateTest, RebuildSpanPauseSharesWithReplicasImmediately) {
 }
 
 // ============================================================================
+// Placement-only classification (pg_history_t.vuln_placement_only).
+//
+// A window is placement-only while the acting set never shows reduced
+// redundancy (PeeringState::redundancy_reduced()). Placement-only windows
+// and their rebuild spans are closed as usual but not counted in
+// pg_vulnerability_duration/pg_rebuild_duration or their _min/_max.
+// Tests 18 and 20 remap shard 1 from OSD 1 to OSD 9 with a trimmed log, so
+// OSD 9 is backfilled while pg_temp keeps OSD 1 in the acting set: a
+// rebalance with redundancy intact.
+// ============================================================================
+
+// ============================================================================
+// Test 18: a rebalance that backfills behind a complete acting set is
+// placement-only: its window and rebuild span close without being counted.
+// ============================================================================
+TEST_F(PeeringStateTest, VulnerabilityWindowPlacementOnlyOnRebalance) {
+  dout(0) << "== VulnerabilityWindowPlacementOnlyOnRebalance ==" << dendl;
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  test_append_log_entry();
+  eversion_t expected_tail = test_append_log_entry();
+  eversion_t expected =
+    test_append_log_entry(shard_id_set(), shard_id_set(), false, true);
+  test_peering();
+  verify_all_active_clean(expected, expected_tail);
+
+  auto *primary = get_ps(acting_primary);
+  // Give the PG an object so the backfill target counts as misplaced.
+  primary->update_stats_wo_resched([](pg_history_t &, pg_stat_t &s) {
+    s.stats.sum.num_objects = 1;
+  });
+  call_prepare_stats(acting_primary);
+  PerfCounters *perf = get_listener(acting_primary)->recoverystate_perf;
+
+  modify_up_acting(1, 9);
+  test_create_peering_state(9, 1);
+  test_init(9);
+  test_event_initialize(9);
+  test_peering();
+  verify_all_active_backfilling(expected, expected_tail);
+  ASSERT_FALSE(primary->is_undersized());
+  ASSERT_FALSE(primary->redundancy_reduced())
+      << "pg_temp must keep a complete acting set during the backfill";
+
+  call_prepare_stats(acting_primary);  // window opens
+  {
+    const auto &h = primary->get_info().history;
+    ASSERT_GT(primary->get_info().stats.stats.sum.num_objects_misplaced, 0)
+        << "the backfill target must make the PG vulnerable";
+    ASSERT_GT(h.last_degraded, h.vuln_window_reported);
+    ASSERT_GT(h.last_rebuild_active_start, h.rebuild_span_reported)
+        << "backfilling must arm a rebuild span";
+    EXPECT_TRUE(h.vuln_placement_only);
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+  test_prepare_backfill_for_missing(9, 1, expected);
+  test_begin_peer_recover(9, 1);
+  test_on_peer_recover(9, 1, expected);
+  test_recover_got(9, expected);
+  test_object_recovered();
+  test_update_peer_last_backfill(9, 1, hobject_t::get_max());
+  test_update_backfill_progress(9, hobject_t::get_max());
+  test_event_recovery_done(9);
+  test_event_backfilled();
+  dispatch_all();
+  EXPECT_TRUE(new_epoch(true));
+  test_peering();
+  verify_all_active_clean(expected, expected_tail);
+
+  call_prepare_stats(acting_primary);  // window closes, not counted
+
+  {
+    const auto &h = primary->get_info().history;
+    EXPECT_LE(h.last_degraded, h.vuln_window_reported)
+        << "the window must still be closed";
+    EXPECT_EQ(h.rebuild_active_accum, utime_t())
+        << "the rebuild span must still be closed";
+  }
+  EXPECT_EQ(perf->get_tavg_ns(rs_pg_vulnerability_duration).second, 0u);
+  EXPECT_EQ(perf->tget(rs_pg_vulnerability_duration_min).to_nsec(), 0u);
+  EXPECT_EQ(perf->tget(rs_pg_vulnerability_duration_max).to_nsec(), 0u);
+  EXPECT_EQ(perf->get_tavg_ns(rs_pg_rebuild_duration).second, 0u);
+  EXPECT_EQ(perf->tget(rs_pg_rebuild_duration_min).to_nsec(), 0u);
+  EXPECT_EQ(perf->tget(rs_pg_rebuild_duration_max).to_nsec(), 0u);
+}
+
+// ============================================================================
+// Test 19: log-based recovery onto a new acting member (missing objects on
+// an acting shard) is redundancy loss: its window and rebuild span are
+// counted.
+// ============================================================================
+TEST_F(PeeringStateTest, VulnerabilityWindowRedundancyLossNotPlacementOnly) {
+  dout(0) << "== VulnerabilityWindowRedundancyLossNotPlacementOnly ==" << dendl;
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  eversion_t v = test_append_log_entry();
+  test_peering();
+  verify_all_active_clean(v, eversion_t());
+  call_prepare_stats(acting_primary);
+  PerfCounters *perf = get_listener(acting_primary)->recoverystate_perf;
+  auto *primary = get_ps(acting_primary);
+
+  modify_up_acting(1, 9);
+  test_create_peering_state(9, 1);
+  test_init(9);
+  test_event_initialize(9);
+  test_peering();
+  ASSERT_TRUE(primary->redundancy_reduced());
+
+  call_prepare_stats(acting_primary);  // window opens
+  {
+    const auto &h = primary->get_info().history;
+    ASSERT_GT(h.last_degraded, h.vuln_window_reported);
+    ASSERT_GT(h.last_rebuild_active_start, h.rebuild_span_reported)
+        << "recovering must arm a rebuild span";
+    EXPECT_FALSE(h.vuln_placement_only);
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+  test_begin_peer_recover(9, 1);
+  test_on_peer_recover(9, 1, v);
+  test_recover_got(9, v);
+  test_object_recovered();
+  test_event_all_replicas_recovered();
+  verify_all_active_clean(v, eversion_t());
+  call_prepare_stats(acting_primary);  // window closes and is recorded
+
+  EXPECT_EQ(perf->get_tavg_ns(rs_pg_vulnerability_duration).second, 1u);
+  EXPECT_GT(perf->tget(rs_pg_vulnerability_duration_max).to_nsec(), 0u);
+  EXPECT_EQ(perf->get_tavg_ns(rs_pg_rebuild_duration).second, 1u);
+  EXPECT_GT(perf->tget(rs_pg_rebuild_duration_max).to_nsec(), 0u);
+}
+
+// ============================================================================
+// Test 20: a placement-only window that later loses redundancy (an acting
+// OSD goes down mid-rebalance) is cleared once, marks info dirty, and is
+// never set back. Publishes with no transition, before and after, must
+// leave pg_history_t unchanged and info clean, so the flag cannot force a
+// full _info write on every client write during a rebalance.
+// ============================================================================
+TEST_F(PeeringStateTest, VulnerabilityWindowPlacementOnlyClearedOnceOnLoss) {
+  dout(0) << "== VulnerabilityWindowPlacementOnlyClearedOnceOnLoss ==" << dendl;
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  test_append_log_entry();
+  eversion_t expected_tail = test_append_log_entry();
+  eversion_t expected =
+    test_append_log_entry(shard_id_set(), shard_id_set(), false, true);
+  test_peering();
+  verify_all_active_clean(expected, expected_tail);
+
+  auto *primary = get_ps(acting_primary);
+  primary->update_stats_wo_resched([](pg_history_t &, pg_stat_t &s) {
+    s.stats.sum.num_objects = 1;
+  });
+  call_prepare_stats(acting_primary);
+
+  modify_up_acting(1, 9);
+  test_create_peering_state(9, 1);
+  test_init(9);
+  test_event_initialize(9);
+  test_peering();
+  verify_all_active_backfilling(expected, expected_tail);
+
+  call_prepare_stats(acting_primary);  // window opens, placement-only
+  ASSERT_TRUE(primary->get_info().history.vuln_placement_only);
+
+  auto drain_and_check_publishes_keep_history = [&](const char *when) {
+    {
+      ObjectStore::Transaction t;
+      primary->write_if_dirty(t);
+    }
+    ASSERT_FALSE(primary->debug_has_dirty_state());
+    const pg_history_t history = primary->get_info().history;
+    call_prepare_stats(acting_primary);
+    call_prepare_stats(acting_primary);
+    EXPECT_EQ(primary->get_info().history, history)
+        << when << ": a publish with no transition must not change history";
+    EXPECT_FALSE(primary->debug_has_dirty_state())
+        << when << ": a publish with no transition must not mark info dirty";
+  };
+  drain_and_check_publishes_keep_history("placement-only, backfilling");
+
+  // An acting OSD goes down mid-rebalance: the PG becomes undersized.
+  osd_down(2, 2);
+  test_peering();
+  ASSERT_TRUE(primary->is_peered());
+  ASSERT_TRUE(primary->redundancy_reduced());
+  {
+    ObjectStore::Transaction t;
+    primary->write_if_dirty(t);
+  }
+  ASSERT_FALSE(primary->debug_has_dirty_state());
+
+  call_prepare_stats(acting_primary);
+  EXPECT_FALSE(primary->get_info().history.vuln_placement_only);
+  EXPECT_TRUE(primary->debug_has_dirty_state())
+      << "clearing the flag must mark info dirty for a prompt write";
+  EXPECT_TRUE(primary->rebuild_stats_unshared)
+      << "clearing the flag must be shared with replicas";
+
+  drain_and_check_publishes_keep_history("after redundancy loss");
+  EXPECT_FALSE(primary->get_info().history.vuln_placement_only)
+      << "the flag must never be set back within the same window";
+}
+
+// ============================================================================
 // Main
 // ============================================================================
 

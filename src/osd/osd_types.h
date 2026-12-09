@@ -2398,7 +2398,7 @@ struct pg_stat_t {
   utime_t last_active;  // state & PG_STATE_ACTIVE
   utime_t last_peered;  // state & PG_STATE_ACTIVE || state & PG_STATE_PEERED
   utime_t last_clean;   // state & PG_STATE_CLEAN
-  utime_t last_degraded; // state & (PG_STATE_DEGRADED | PG_STATE_UNDERSIZED)
+  utime_t last_degraded; // vulnerability-window onset, mirrors pg_history_t
   utime_t last_unstale; // (state & PG_STATE_STALE) == 0
   utime_t last_undegraded; // (state & PG_STATE_DEGRADED) == 0
   utime_t last_fullsized; // (state & PG_STATE_UNDERSIZED) == 0
@@ -3047,6 +3047,16 @@ struct pg_history_t {
    */
   utime_t rebuild_active_accum;
 
+  /**
+   * True while the open vulnerability window has never shown reduced
+   * redundancy (PeeringState::redundancy_reduced()), e.g. a CRUSH
+   * rebalance backfilling behind a complete acting set. Set when the
+   * window latches, cleared on the first reduced sample and never set
+   * again for that window. Read only while a window is open. Defaults to
+   * false, so an unknown or older-peer value counts as redundancy loss.
+   */
+  bool vuln_placement_only = false;
+
   friend bool operator==(const pg_history_t& l, const pg_history_t& r) {
     return
       l.epoch_created == r.epoch_created &&
@@ -3071,7 +3081,8 @@ struct pg_history_t {
       l.vuln_window_reported == r.vuln_window_reported &&
       l.last_rebuild_active_start == r.last_rebuild_active_start &&
       l.rebuild_span_reported == r.rebuild_span_reported &&
-      l.rebuild_active_accum == r.rebuild_active_accum;
+      l.rebuild_active_accum == r.rebuild_active_accum &&
+      l.vuln_placement_only == r.vuln_placement_only;
   }
 
   pg_history_t() {}
@@ -3171,6 +3182,18 @@ struct pg_history_t {
     {
       const bool mine_open = last_degraded > vuln_window_reported;
       const bool other_open = other.last_degraded > vuln_window_reported;
+      // Placement-only only if every side holding the open window agrees.
+      bool merged_placement_only = vuln_placement_only;
+      if (mine_open && other_open) {
+        merged_placement_only =
+          vuln_placement_only && other.vuln_placement_only;
+      } else if (other_open) {
+        merged_placement_only = other.vuln_placement_only;
+      }
+      if (merged_placement_only != vuln_placement_only) {
+        vuln_placement_only = merged_placement_only;
+        modified = true;
+      }
       utime_t merged_last_degraded;
       if (mine_open && other_open) {
         merged_last_degraded = std::min(last_degraded, other.last_degraded);

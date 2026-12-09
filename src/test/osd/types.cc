@@ -3125,6 +3125,118 @@ TEST(pg_history_t, decode_pre_v11_defaults_vulnerability_fields)
   EXPECT_EQ(utime_t(), decoded.rebuild_active_accum);
 }
 
+// A peer on older code encodes pg_history_t at struct_v=11, without
+// vuln_placement_only. It must decode as false (redundancy loss), so an
+// open window from such a peer is never classified placement-only.
+TEST(pg_history_t, decode_pre_v12_defaults_placement_only_false)
+{
+  pg_history_t src;
+  src.epoch_created = 5;
+  src.last_degraded = utime_t(150, 0);
+  src.vuln_window_reported = utime_t(100, 0);
+
+  bufferlist bl;
+  ENCODE_START(11, 4, bl);
+  encode(src.epoch_created, bl);
+  encode(src.last_epoch_started, bl);
+  encode(src.last_epoch_clean, bl);
+  encode(src.last_epoch_split, bl);
+  encode(src.same_interval_since, bl);
+  encode(src.same_up_since, bl);
+  encode(src.same_primary_since, bl);
+  encode(src.last_scrub, bl);
+  encode(src.last_scrub_stamp, bl);
+  encode(src.last_deep_scrub, bl);
+  encode(src.last_deep_scrub_stamp, bl);
+  encode(src.last_clean_scrub_stamp, bl);
+  encode(src.last_epoch_marked_full, bl);
+  encode(src.last_interval_started, bl);
+  encode(src.last_interval_clean, bl);
+  encode(src.epoch_pool_created, bl);
+  encode(src.prior_readable_until_ub, bl);
+  encode(src.last_degraded, bl);
+  encode(src.last_clean, bl);
+  encode(src.vuln_window_reported, bl);
+  encode(src.last_rebuild_active_start, bl);
+  encode(src.rebuild_span_reported, bl);
+  encode(src.rebuild_active_accum, bl);
+  ENCODE_FINISH(bl);
+
+  pg_history_t decoded;
+  decoded.vuln_placement_only = true;
+  auto p = bl.cbegin();
+  decoded.decode(p);
+
+  EXPECT_EQ(src.last_degraded, decoded.last_degraded);
+  EXPECT_EQ(src.vuln_window_reported, decoded.vuln_window_reported);
+  EXPECT_FALSE(decoded.vuln_placement_only);
+}
+
+// vuln_placement_only merges with the open window: placement-only only if
+// every side holding the open window says so.
+TEST(pg_history_t, merge_placement_only_both_open_is_and)
+{
+  utime_t t0(100, 0), t1(150, 0);
+  pg_history_t local;
+  local.vuln_window_reported = t0;
+  local.last_degraded = t1;
+  local.vuln_placement_only = true;
+
+  pg_history_t peer = local;
+  peer.vuln_placement_only = false; // peer saw reduced redundancy
+
+  ASSERT_TRUE(local.merge(peer));
+  EXPECT_FALSE(local.vuln_placement_only);
+
+  // The reverse direction leaves a false flag false.
+  pg_history_t other = local;
+  other.vuln_placement_only = true;
+  EXPECT_FALSE(local.merge(other));
+  EXPECT_FALSE(local.vuln_placement_only);
+}
+
+TEST(pg_history_t, merge_placement_only_follows_the_open_side)
+{
+  utime_t t0(100, 0), t1(150, 0);
+  // Local has no open window; the peer's open window comes with its flag.
+  pg_history_t local;
+  local.vuln_window_reported = t0;
+  local.last_degraded = t0;
+  local.vuln_placement_only = false;
+
+  pg_history_t peer;
+  peer.vuln_window_reported = t0;
+  peer.last_degraded = t1;
+  peer.vuln_placement_only = true;
+
+  ASSERT_TRUE(local.merge(peer));
+  EXPECT_EQ(t1, local.last_degraded);
+  EXPECT_TRUE(local.vuln_placement_only);
+
+  // Local holds the open window; a peer with none does not change the flag.
+  pg_history_t closed_peer;
+  closed_peer.vuln_window_reported = t0;
+  closed_peer.last_degraded = t0;
+  closed_peer.vuln_placement_only = false;
+  EXPECT_FALSE(local.merge(closed_peer));
+  EXPECT_TRUE(local.vuln_placement_only);
+}
+
+TEST(pg_history_t, merge_placement_only_ignored_when_no_window_open)
+{
+  utime_t t0(100, 0);
+  pg_history_t local;
+  local.vuln_window_reported = t0;
+  local.last_degraded = t0;
+  local.vuln_placement_only = false;
+
+  pg_history_t peer = local;
+  peer.vuln_placement_only = true; // stale leftover from a closed window
+
+  EXPECT_FALSE(local.merge(peer));
+  EXPECT_FALSE(local.vuln_placement_only);
+}
+
 // pg_history_t::merge()'s active-rebuild span onset fields
 // (last_rebuild_active_start/rebuild_span_reported) are pg_rebuild_duration's
 // counterpart to the vulnerability-window tests above, with the same

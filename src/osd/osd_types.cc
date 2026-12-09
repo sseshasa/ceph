@@ -3916,7 +3916,7 @@ list<pool_stat_t> pool_stat_t::generate_test_instances()
 
 void pg_history_t::encode(ceph::buffer::list &bl) const
 {
-  ENCODE_START(11, 4, bl);
+  ENCODE_START(12, 4, bl);
   encode(epoch_created, bl);
   encode(last_epoch_started, bl);
   encode(last_epoch_clean, bl);
@@ -3940,12 +3940,13 @@ void pg_history_t::encode(ceph::buffer::list &bl) const
   encode(last_rebuild_active_start, bl);
   encode(rebuild_span_reported, bl);
   encode(rebuild_active_accum, bl);
+  encode(vuln_placement_only, bl);
   ENCODE_FINISH(bl);
 }
 
 void pg_history_t::decode(ceph::buffer::list::const_iterator &bl)
 {
-  DECODE_START_LEGACY_COMPAT_LEN(11, 4, 4, bl);
+  DECODE_START_LEGACY_COMPAT_LEN(12, 4, 4, bl);
   decode(epoch_created, bl);
   decode(last_epoch_started, bl);
   if (struct_v >= 3)
@@ -4012,6 +4013,11 @@ void pg_history_t::decode(ceph::buffer::list::const_iterator &bl)
     last_rebuild_active_start = rebuild_span_reported;
     rebuild_active_accum = utime_t();
   }
+  if (struct_v >= 12) {
+    decode(vuln_placement_only, bl);
+  } else {
+    vuln_placement_only = false;
+  }
   DECODE_FINISH(bl);
 }
 
@@ -4042,6 +4048,7 @@ void pg_history_t::dump(Formatter *f) const
   f->dump_stream("last_rebuild_active_start") << last_rebuild_active_start;
   f->dump_stream("rebuild_span_reported") << rebuild_span_reported;
   f->dump_stream("rebuild_active_accum") << rebuild_active_accum;
+  f->dump_bool("vuln_placement_only", vuln_placement_only);
 }
 
 list<pg_history_t> pg_history_t::generate_test_instances()
@@ -4072,6 +4079,7 @@ list<pg_history_t> pg_history_t::generate_test_instances()
   o.back().last_rebuild_active_start = utime_t(23, 24);
   o.back().rebuild_span_reported = utime_t(25, 26);
   o.back().rebuild_active_accum = utime_t(0, 27);
+  o.back().vuln_placement_only = true;
   return o;
 }
 
